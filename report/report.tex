@@ -1,0 +1,143 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{Campaign Targeting Explorer: Visual Decision Support for Bank Telemarketing Managers}
+
+\author{
+\IEEEauthorblockN{Member One, Member Two, Member Three}
+\IEEEauthorblockA{Course name, Final Project\\
+App: \url{https://YOUR-APP.onrender.com}\\
+Code: \url{https://github.com/YOUR-ORG/bank-campaign-dash}}
+}
+
+\maketitle
+
+\begin{abstract}
+Outbound telemarketing is expensive. Most calls fail, and a manager must decide whom to call, when, and how many times. We present \emph{Campaign Targeting Explorer}, a publicly hosted Dash application. It turns an uploaded call log into four linked, interactive views and is demonstrated on the UCI Bank Marketing dataset (41{,}176 calls, 11.3\% subscription rate). A custom D3 variable-width bar chart shows the size and the conversion rate of each client segment at the same time. Linked views show how monthly call volume relates to conversion, where extra calls stop paying off, and how pairs of numeric conditions relate to conversion. The app shows, for example, that capping calls at four per client would save 19\% of calls while losing 7\% of subscriptions.
+\end{abstract}
+
+\section{Introduction}
+A retail bank's telemarketing manager runs campaigns that sell term deposits by phone. In the campaigns we study, only about one call in nine succeeded, and some clients were called more than 40 times. The manager's levers are concrete: which segments to put on the call list, when to run the campaign, how many attempts to allow per client, and which channel to use. Our app tells a three-part story that follows those levers. First, \emph{who} converts, and whether they are numerous enough to matter. Second, \emph{when}: pushing more calls in a month did not buy proportionally more subscriptions. Third, \emph{when to stop}: each additional call to the same client is worth less. Every chart title is computed from the uploaded file and states the current takeaway, so the narrative updates when the manager uploads a new campaign export or filters the data.
+
+\section{Dataset Selection (What)}
+\textbf{Source and license.} We use \texttt{bank-additional-full.csv} from the UCI Machine Learning Repository's \emph{Bank Marketing} dataset~\cite{uci}, described in Moro~et~al.~\cite{moro}. It holds 41{,}188 phone contacts made by a Portuguese bank between May 2008 and November 2010, with 21 columns: 10 categorical and 10 numerical inputs plus the outcome \texttt{y} (subscribed: yes/no). The dataset is licensed under CC~BY~4.0.
+
+\textbf{Cleaning.} The app runs the same cleaning pipeline on every upload. (1) It detects the separator (the UCI file uses ``;''), strips quotes and whitespace, and converts numeric text to numbers. (2) It removes 12 exact duplicate rows, leaving 41{,}176. (3) It keeps the value \texttt{unknown} as its own category, because it is informative (e.g., 21\% of clients have an unknown credit-default status). Genuinely missing text values become \texttt{missing}, and missing numbers are filled with the median; the UCI file has none. (4) It derives \texttt{previously\_contacted} from \texttt{pdays}, where the code 999 means ``never contacted'' and covers 96\% of rows. (5) It derives \texttt{age\_group} from \texttt{age}. (6) It builds a time key: the file has a month name but no year. Because the rows are in date order, the year is inferred from month roll-overs (May~2008 to Nov~2010, 26 months with data). If the rows are not in date order, as in the random 10\% sample file, the app falls back to calendar months.
+
+\begin{table}[t]
+\caption{Attributes used by the app (data abstraction)}
+\label{tab:attrs}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{1.35cm}@{}}
+\toprule
+Attribute & Type & Key/Value \\
+\midrule
+job, marital, contact, poutcome & Categorical & Key \\
+education, age\_group (derived) & Ordinal & Key \\
+period (derived YYYY-MM) & Ordinal (time) & Key \\
+previously\_contacted (derived) & Categorical & Key \\
+y (subscribed) & Categorical, binary & Value \\
+age & Quantitative & Value \\
+campaign (calls this campaign) & Quantitative (count) & Value; key when binned \\
+duration (s), previous & Quantitative & Value \\
+euribor3m, nr.employed, cons.conf.idx & Quantitative & Value \\
+subscription rate, $n$ (derived) & Quantitative & Value \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:attrs} gives the data abstraction. The table is a flat table of items (calls). Categorical, ordinal and binned attributes act as keys that group items, and the derived \emph{subscription rate} and \emph{count} are the values that the charts encode.
+
+\textbf{Relevance of the domain.} Banks spend heavily on direct marketing, and every wasted call costs agent time and client goodwill. A tool that shifts calls toward receptive clients and away from repeated attempts improves both efficiency and the client relationship.
+
+\textbf{Questions the dataset can answer.} The dataset can answer which client attributes (job, age, prior campaign outcome, channel) relate to subscription, how conversion changed over time and with the economic climate (Euribor, employment), and how outcomes depend on the number of attempts. It is observational, so it supports targeting hypotheses rather than causal claims.
+
+\section{User Identification (Why)}
+\textbf{Audience.} Our user is the \emph{campaign manager in a retail bank's direct-marketing unit}. This person plans outbound campaigns for a product such as a term deposit, sets call lists and attempt limits, and reports cost per acquisition.
+
+\textbf{Decisions and supporting data.} The manager decides (a) which segments to prioritize, using job, age, prior outcome and contact channel; (b) when to run or scale a campaign, using month and the economic indicators; and (c) how many attempts to allow per client, using \texttt{campaign}. A table of 41k rows, or even a pivot table of rates, hides two things the manager needs to see together: how good a segment is and how big it is. It also hides where a trend bends. Visualization makes size versus rate, trend shape, and diminishing returns visible at a glance.
+
+\textbf{Abstract tasks.}
+\begin{enumerate}
+\item[T1] \emph{Compare subscription rates across client segments, weighted by segment size} (query: compare; target: distribution and extremes; attributes: job/age\_group/poutcome, y, count).
+\item[T2] \emph{Discover how call volume and conversion changed over the campaign months} (analyze: discover; target: trend; attributes: period, count, y).
+\item[T3] \emph{Locate the number of calls per client after which conversion falls off} (search: locate; target: trend and threshold; attributes: campaign, y).
+\item[T4] \emph{Explore the joint relationship between two numeric attributes and conversion} (analyze: explore; target: correlation; attributes: age, euribor3m, y).
+\end{enumerate}
+
+\textbf{Validation.} We grounded the tasks in the decision problem the data's authors report for this bank: selecting the best set of clients to contact in order to cut campaign cost~\cite{moro}. Each task maps to a lever the manager controls: list selection (T1), campaign timing and scale (T2), the attempt cap (T3), and reading the economic context (T4). We excluded \texttt{duration} from targeting views because it is only known after a call ends. It remains available in T4 for post-hoc analysis of call quality.
+
+\section{Charts (How)}
+Design choices follow the What--Why--How framework and the effectiveness and expressiveness principles~\cite{munzner}. All charts share one encoding convention. Teal always encodes conversion (subscription rate), and grey encodes volume or below-average segments. Titles are generated from the filtered data. Fig.~\ref{fig:seg}--\ref{fig:heat} show the views for the full UCI file.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_segments.png}
+\caption{Chart 1 (custom D3): variable-width bar chart of subscription rate by job.}
+\label{fig:seg}
+\end{figure}
+
+\textbf{Chart 1: SegmentMosaic (custom, T1).} \emph{Marks:} one rectangle per category, an area mark. \emph{Channels:} the horizontal \emph{length} of a column encodes the segment's share of calls (quantitative), and its vertical position/length on a common baseline encodes subscription rate (quantitative). Width times height is therefore proportional to subscriptions won. Hue (teal or grey) redundantly encodes above or below the overall rate, which a dashed reference line also marks. Columns are sorted by rate. Position on a common scale is the most effective channel for the rate that managers compare. Width adds size without a second chart, which an ordinary bar chart cannot show. Fig.~\ref{fig:seg} shows that students (2.1\% of calls) and retirees (4.2\%) convert at 31\% and 25\%, while blue-collar clients make up 22\% of calls but convert at only 6.9\%. \emph{Rejected:} a sorted bar chart of rate, because it makes 875 students look as important as 10{,}419 admin clients; and a scatterplot of size versus rate, because it loses the part-to-whole reading. \emph{Build:} a React function component that draws with D3~v7 (scales, axes, data join) in a \texttt{useEffect} hook and re-renders through a \texttt{ResizeObserver}. It is bundled with webpack, and its Python class is generated by \texttt{dash-generate-components}. A click calls \texttt{setProps(\{selected\})}, which exposes the selected category to Dash callbacks.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_time.png}
+\caption{Chart 2: monthly call volume (bars) and subscription rate (line).}
+\label{fig:time}
+\end{figure}
+
+\textbf{Chart 2: Volume and conversion over time (T2).} \emph{Marks:} bars (volume) and a line with point marks (rate), stacked in two vertically aligned panels that share the ordinal month axis. \emph{Channels:} vertical position or length for both quantities, and horizontal position for time. Separate aligned panels avoid the misleading scaling of a dual-axis chart. Fig.~\ref{fig:time} shows the strongest pattern in the data: the busiest months converted worst (May~2008: 7{,}762 calls at 3.1\%; Spearman $\rho=-0.67$ across months). From mid-2009 volume fell sharply and monthly rates mostly exceeded 35\%. \emph{Rejected:} a dual-axis line chart, because the arbitrary alignment of two y-scales invites false crossings; and a calendar heatmap, because 26 sparse months do not fill a calendar.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_cap.png}
+\caption{Chart 3: subscription rate by number of calls to a client, with a cap of 4.}
+\label{fig:cap}
+\end{figure}
+
+\textbf{Chart 3: Diminishing returns and the attempt cap (T3).} \emph{Marks:} bars for each call count (1--14, with a 15+ bin) and error-bar line marks. \emph{Channels:} length for rate, and position along an ordered axis for the count. Hue separates calls within the cap (teal) from calls beyond it (light grey), and a dotted rule marks the cap. 95\% Wilson intervals show that rates beyond about 10 calls rest on few clients. Fig.~\ref{fig:cap} shows the rate falling from 13.0\% on the first call to 9.4\% by the fourth and below 8\% afterwards. With a cap of 4, the title reports that 19\% of calls would be saved and 7\% of subscriptions lost; a cap of 6 saves 11\% of calls and loses 2\%. \emph{Rejected:} a cumulative-gain curve, because managers reason in whole calls and the curve hides per-attempt rates.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_heat.png}
+\caption{Chart 4: subscription rate by age and 3-month Euribor (binned heatmap).}
+\label{fig:heat}
+\end{figure}
+
+\textbf{Chart 4: Two-attribute relationship (T4).} \emph{Marks:} rectangular area marks in a 2-D grid of equal-width bins. \emph{Channels:} horizontal and vertical position for the two quantitative attributes, and a sequential single-hue luminance ramp for rate. Cells with fewer than 30 clients are left blank rather than shown with noisy rates. Binning solves overplotting: a raw scatterplot of 41k points with a binary colour, which we rejected, reduces to a solid blob. Fig.~\ref{fig:heat} shows that conversion depends far more on the interest-rate climate than on age. Clients called when Euribor was in its lowest third converted at 24.4\%, versus 5.3\% in its highest third. Clients aged 60+ convert at 40\% overall but were called almost only in the low-rate regime, a confound the view makes visible. Equal-width bins keep the gaps in Euribor honest; they reveal that the bank operated in two distinct rate regimes.
+
+\textbf{Controls and linking.} Each control answers one question.
+(1)~\emph{File upload}: ``What do my own campaign's numbers say?'' All views are computed from the uploaded file. Columns are inferred from types, so the app does not depend on hard-coded column names.
+(2)~\emph{Segment-by dropdown} (Chart 1): ``Which client attribute separates converters best?''
+(3)~\emph{Click a column in Chart 1}: ``How do the trend, the call curve and the conditions look for this segment alone?'' This filters Charts 2--4 and the KPI cards.
+(4)~\emph{Click a month in Chart 2}: ``Who converted in this month?'' This filters Charts 1, 3 and 4.
+(5)~\emph{Cap slider} (Chart 3): ``What would a cap of $N$ calls cost and save?''
+(6)~\emph{x/y dropdowns} (Chart 4): ``Which pair of conditions marks high conversion?''
+(7)~\emph{Outcome dropdown} and \emph{Reset}: choose the yes/no target in other files and clear all filters.
+All views also have tooltips that report counts, so small segments are never over-read. Filters are linked through Dash callbacks: Chart 1's \texttt{selected} prop and a store holding the selected month are inputs to every other chart's callback.
+
+\textbf{Changes since the Tableau draft.} \textcolor{red}{[Edit to match your draft.]} The Tableau draft used a sorted bar chart of rate by job, which hid segment size; it became the custom variable-width chart. The draft's dual-axis time chart became two aligned panels. We added confidence intervals and the cap simulation to Chart 3, replaced the scatterplot with a binned heatmap, and replaced static titles with data-driven takeaway titles.
+
+\section{Use Case}
+Ana manages the next term-deposit campaign with a budget of 20{,}000 calls. She uploads last year's export. Chart~1, segmented by job, shows that retirees and students convert 2--3$\times$ the average but are small. Switching the dropdown to \texttt{poutcome} shows that clients whose previous campaign succeeded convert at 65\%, so she puts all of them at the top of the list. She clicks \emph{retired}: Chart~3 updates, showing a first-call rate of 29\%, and Chart~4 shows that retirees convert at 47.5\% when Euribor is low. In Chart~2 she sees that the flood of May~2008 calls converted at 3\%, so she spreads volume across months instead. Finally she drags the cap slider. A cap of 4 for the general list saves about a fifth of the calls for a 7\% loss in subscriptions, and she reallocates those calls to the high-converting segments.
+
+\section{Conclusion}
+Campaign Targeting Explorer turns a raw call log into three actionable answers: whom to prioritize (small, high-converting segments and prior successes), when not to push volume, and where to cap attempts. The custom variable-width chart shows segment rate and size together, and the linked filters let a manager test each answer for any segment or month. \emph{Limitations:} the data are observational, and the economic climate and time are confounded with volume, so the views suggest hypotheses to test, for example with an A/B test of a call cap, rather than causal effects. The data also come from one bank in 2008--2010. Future work includes cost inputs to show cost per acquisition directly.
+
+\begin{thebibliography}{1}
+\bibitem{moro} S.~Moro, P.~Cortez, and P.~Rita, ``A data-driven approach to predict the success of bank telemarketing,'' \emph{Decision Support Systems}, vol.~62, pp.~22--31, 2014.
+\bibitem{uci} S.~Moro, P.~Rita, and P.~Cortez, ``Bank Marketing,'' UCI Machine Learning Repository, 2014, doi: 10.24432/C5K306. License: CC BY 4.0.
+\bibitem{munzner} T.~Munzner, \emph{Visualization Analysis and Design}. Boca Raton, FL, USA: CRC Press, 2014.
+\end{thebibliography}
+
+\end{document}

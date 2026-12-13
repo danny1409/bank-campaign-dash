@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+component_src/node_modules/
+.venv/
+.DS_Store
