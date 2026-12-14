@@ -5,12 +5,12 @@
 \usepackage{array}
 \usepackage{url}
 \usepackage[hidelinks]{hyperref}
-\usepackage{xcolor}
 \graphicspath{{figures/}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
 
 \begin{document}
 
-\title{Campaign Targeting Explorer: Visual Decision Support for Bank Telemarketing Managers}
+\title{Campaign Targeting Explorer: Helping Bank Telemarketing Managers Decide Whom to Call}
 
 \author{
 \IEEEauthorblockN{Member One, Member Two, Member Three}
@@ -22,117 +22,200 @@ Code: \url{https://github.com/YOUR-ORG/bank-campaign-dash}}
 \maketitle
 
 \begin{abstract}
-Outbound telemarketing is expensive. Most calls fail, and a manager must decide whom to call, when, and how many times. We present \emph{Campaign Targeting Explorer}, a publicly hosted Dash application. It turns an uploaded call log into four linked, interactive views and is demonstrated on the UCI Bank Marketing dataset (41{,}176 calls, 11.3\% subscription rate). A custom D3 variable-width bar chart shows the size and the conversion rate of each client segment at the same time. Linked views show how monthly call volume relates to conversion, where extra calls stop paying off, and how pairs of numeric conditions relate to conversion. The app shows, for example, that capping calls at four per client would save 19\% of calls while losing 7\% of subscriptions.
+Most telemarketing calls fail, and each one costs agent time. We built \emph{Campaign Targeting Explorer}, a Dash web app that helps a bank's campaign manager decide whom to call, when to call, and when to stop. We started with a Tableau dashboard (Phase~1) and rebuilt it in Dash (Phase~2) after finding four problems with it. The app uses the UCI Bank Marketing data: 41{,}176 calls, of which 11.3\% ended in a subscription. It has four linked charts. One is a custom D3 chart that shows how well each client group converts and how many calls it received. Every chart title is computed from the data and states the main finding. For example, the app shows that stopping at four calls per client would save 19\% of calls and lose 7\% of subscriptions.
 \end{abstract}
 
 \section{Introduction}
-A retail bank's telemarketing manager runs campaigns that sell term deposits by phone. In the campaigns we study, only about one call in nine succeeded, and some clients were called more than 40 times. The manager's levers are concrete: which segments to put on the call list, when to run the campaign, how many attempts to allow per client, and which channel to use. Our app tells a three-part story that follows those levers. First, \emph{who} converts, and whether they are numerous enough to matter. Second, \emph{when}: pushing more calls in a month did not buy proportionally more subscriptions. Third, \emph{when to stop}: each additional call to the same client is worth less. Every chart title is computed from the uploaded file and states the current takeaway, so the narrative updates when the manager uploads a new campaign export or filters the data.
+A retail bank sells term deposits by phone. In the campaigns we study, about one call in nine led to a subscription, and one client was called 56 times. The campaign manager controls four things: which clients go on the call list, when the campaign runs, how many times each client may be called, and which phone channel to use.
 
-\section{Dataset Selection (What)}
-\textbf{Source and license.} We use \texttt{bank-additional-full.csv} from the UCI Machine Learning Repository's \emph{Bank Marketing} dataset~\cite{uci}, described in Moro~et~al.~\cite{moro}. It holds 41{,}188 phone contacts made by a Portuguese bank between May 2008 and November 2010, with 21 columns: 10 categorical and 10 numerical inputs plus the outcome \texttt{y} (subscribed: yes/no). The dataset is licensed under CC~BY~4.0.
+Our app is organised around three questions that match these choices. \emph{Who} subscribes, and are there enough of them to matter? \emph{When} do calls work? \emph{When should we stop} calling the same client? Each chart answers one question, and its title gives the answer for the data currently selected.
 
-\textbf{Cleaning.} The app runs the same cleaning pipeline on every upload. (1) It detects the separator (the UCI file uses ``;''), strips quotes and whitespace, and converts numeric text to numbers. (2) It removes 12 exact duplicate rows, leaving 41{,}176. (3) It keeps the value \texttt{unknown} as its own category, because it is informative (e.g., 21\% of clients have an unknown credit-default status). Genuinely missing text values become \texttt{missing}, and missing numbers are filled with the median; the UCI file has none. (4) It derives \texttt{previously\_contacted} from \texttt{pdays}, where the code 999 means ``never contacted'' and covers 96\% of rows. (5) It derives \texttt{age\_group} from \texttt{age}. (6) It builds a time key: the file has a month name but no year. Because the rows are in date order, the year is inferred from month roll-overs (May~2008 to Nov~2010, 26 months with data). If the rows are not in date order, as in the random 10\% sample file, the app falls back to calendar months.
+Section~\ref{sec:tableau} describes our Phase~1 Tableau draft and what we changed. Sections~\ref{sec:data}--\ref{sec:charts} cover the data, the users and the charts of the final app. Section~\ref{sec:use} walks through a use case.
+
+\section{Phase 1: Tableau Draft}
+\label{sec:tableau}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{fig_tableau.png}
+\caption{Phase~1 Tableau dashboard (screenshot). Four views share four filter drop-downs. Blue means ``did not subscribe'' and orange means ``subscribed''.}
+\label{fig:tableau}
+\end{figure*}
+
+Our first version was a Tableau dashboard titled ``Bank Marketing Campaign Dashboard: Who will subscribe and When?'' (Fig.~\ref{fig:tableau}). It had four views and four filter drop-downs: marital status, education, contact type and previous campaign outcome.
+
+\begin{itemize}
+\item \emph{Age:} a histogram of clients in 5-year age bins, split by outcome. Title: ``Most customers and most subscribers are aged between 25--65''.
+\item \emph{Calls:} a line chart of the subscription rate for clients called 1 to 10 times. Title: ``Subscription Rates Generally Decline as the Number of Calls Increases''.
+\item \emph{Job:} a sorted horizontal bar chart of subscription rate by job, with students highlighted. Title: ``Students and retired people have high subscription rates whereas blue-collar workers have low rates''.
+\item \emph{Month:} calls per calendar month (top) and subscription rate per month (bottom). Title: ``May received most calls but the lowest subscription rate''.
+\end{itemize}
+
+Some ideas worked and we kept them. Titles that state a finding are easier to read than titles that name a chart. The job ranking, the decline in rate with more calls, and the busy but weak month of May were all real patterns.
+
+Reviewing the draft against the manager's decisions, we found four problems.
+
+\emph{1. Rates without sizes.} The job chart shows that students convert best, but not that they received only 2.1\% of calls. A manager could not tell whether a group was worth targeting.
+
+\emph{2. Counts instead of rates.} The age histogram shows how many clients each age bin holds. The orange part of each bar is too thin to compare, so the chart cannot show which ages convert. Its title describes who was called, not what to do.
+
+\emph{3. Years mixed together.} The month chart adds May 2008, May 2009 and May 2010 into one bar of about 13{,}800 calls. This hides the main trend in the data: call volume dropped sharply after 2008, and conversion rose.
+
+\emph{4. Fixed titles and no linking.} The titles were typed by hand, so they became wrong as soon as a filter was applied. The charts also did not filter each other. Orange meant ``subscribed'' in the age chart, ``highlighted'' in the job chart and ``rate'' in the month chart.
+
+Table~\ref{tab:changes} lists how each view changed in Phase~2.
 
 \begin{table}[t]
-\caption{Attributes used by the app (data abstraction)}
-\label{tab:attrs}
+\caption{From the Tableau draft to the Dash app}
+\label{tab:changes}
 \centering
 \footnotesize
-\setlength{\tabcolsep}{3pt}\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{1.35cm}@{}}
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}p{2.2cm}LL@{}}
 \toprule
-Attribute & Type & Key/Value \\
+Phase 1 view & Problem & Phase 2 chart \\
 \midrule
-job, marital, contact, poutcome & Categorical & Key \\
-education, age\_group (derived) & Ordinal & Key \\
-period (derived YYYY-MM) & Ordinal (time) & Key \\
-previously\_contacted (derived) & Categorical & Key \\
-y (subscribed) & Categorical, binary & Value \\
-age & Quantitative & Value \\
-campaign (calls this campaign) & Quantitative (count) & Value; key when binned \\
-duration (s), previous & Quantitative & Value \\
-euribor3m, nr.employed, cons.conf.idx & Quantitative & Value \\
-subscription rate, $n$ (derived) & Quantitative & Value \\
+Job bar chart & Hides group size & Chart 1: variable-width bars (custom D3), any grouping \\
+Month bars & Mixes three years & Chart 2: one point per real month, 2008--2010 \\
+Calls line chart & No cost of calling & Chart 3: bars with a cap slider \\
+Age histogram & Counts, not rates & Chart 4: rate heatmap, age against Euribor \\
+Drop-down filters & Charts not linked & Click a column or month to filter the rest \\
+Typed titles & Wrong after filtering & Titles computed from the data \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-Table~\ref{tab:attrs} gives the data abstraction. The table is a flat table of items (calls). Categorical, ordinal and binned attributes act as keys that group items, and the derived \emph{subscription rate} and \emph{count} are the values that the charts encode.
+\section{Data (What)}
+\label{sec:data}
+We use \texttt{bank-additional-full.csv} from the UCI Bank Marketing dataset~\cite{uci}, described by Moro et al.~\cite{moro}. It has 41{,}188 calls made by a Portuguese bank between May 2008 and November 2010, with 21 columns: 20 inputs and the outcome \texttt{y} (subscribed: yes/no). The license is CC~BY~4.0.
 
-\textbf{Relevance of the domain.} Banks spend heavily on direct marketing, and every wasted call costs agent time and client goodwill. A tool that shifts calls toward receptive clients and away from repeated attempts improves both efficiency and the client relationship.
+The app cleans every file the same way. It detects the separator (the UCI file uses semicolons) and removes 12 duplicate rows, leaving 41{,}176. It keeps the value \texttt{unknown} as its own category, since it carries information: 21\% of clients have an unknown credit-default status. Empty cells are filled (the UCI file has none). It adds an age group column. Finally it builds a year-month column. The file gives the month but not the year. The rows are in date order, so each time the month number goes down, a new year has started. This gives 26 months with calls. If the rows are not in date order, as in the 10\% sample file, the app groups by month name instead.
 
-\textbf{Questions the dataset can answer.} The dataset can answer which client attributes (job, age, prior campaign outcome, channel) relate to subscription, how conversion changed over time and with the economic climate (Euribor, employment), and how outcomes depend on the number of attempts. It is observational, so it supports targeting hypotheses rather than causal claims.
+\begin{table}[t]
+\caption{Attributes used by the app}
+\label{tab:attrs}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}Lp{2.2cm}p{1.3cm}@{}}
+\toprule
+Attribute & Type & Role \\
+\midrule
+job, contact, poutcome & Categorical & Key \\
+age group (derived) & Ordinal & Key \\
+year-month (derived) & Ordinal (time) & Key \\
+campaign (calls to the client) & Quantitative & Key when binned \\
+age, euribor3m, nr.employed, cons.conf.idx & Quantitative & Key when binned \\
+y (subscribed) & Categorical (yes/no) & Value \\
+calls, subscription rate (derived) & Quantitative & Value \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
-\section{User Identification (Why)}
-\textbf{Audience.} Our user is the \emph{campaign manager in a retail bank's direct-marketing unit}. This person plans outbound campaigns for a product such as a term deposit, sets call lists and attempt limits, and reports cost per acquisition.
+The data form one flat table with one row per call (Table~\ref{tab:attrs}). Categories and bins group the rows. The charts show two derived values for each group: the number of calls and the subscription rate.
 
-\textbf{Decisions and supporting data.} The manager decides (a) which segments to prioritize, using job, age, prior outcome and contact channel; (b) when to run or scale a campaign, using month and the economic indicators; and (c) how many attempts to allow per client, using \texttt{campaign}. A table of 41k rows, or even a pivot table of rates, hides two things the manager needs to see together: how good a segment is and how big it is. It also hides where a trend bends. Visualization makes size versus rate, trend shape, and diminishing returns visible at a glance.
+The data can show which client groups subscribe, how results changed over time and with the economy, and how results depend on the number of calls. The data are observational. They suggest who to target, but they cannot prove that a change would cause more subscriptions.
 
-\textbf{Abstract tasks.}
+\section{Users and Tasks (Why)}
+\label{sec:why}
+Our user is the \emph{campaign manager in a retail bank's direct-marketing team}. This person plans phone campaigns, sets the call list and the limit on calls per client, and reports the cost of each new customer.
+
+The manager needs to see two things together: how well a group converts and how big it is. A table of 41{,}000 rows cannot show this, and a pivot table of rates shows only the first. Charts also show where a trend turns, which is hard to see in a table.
+
+We defined four tasks~\cite{munzner}:
 \begin{enumerate}
-\item[T1] \emph{Compare subscription rates across client segments, weighted by segment size} (query: compare; target: distribution and extremes; attributes: job/age\_group/poutcome, y, count).
-\item[T2] \emph{Discover how call volume and conversion changed over the campaign months} (analyze: discover; target: trend; attributes: period, count, y).
-\item[T3] \emph{Locate the number of calls per client after which conversion falls off} (search: locate; target: trend and threshold; attributes: campaign, y).
-\item[T4] \emph{Explore the joint relationship between two numeric attributes and conversion} (analyze: explore; target: correlation; attributes: age, euribor3m, y).
+\item[T1] \emph{Compare} subscription rates across client groups, taking group size into account.
+\item[T2] \emph{Find the trend} in call volume and subscription rate over the campaign months.
+\item[T3] \emph{Find the number of calls} after which further calls rarely work.
+\item[T4] \emph{Explore} how two numeric attributes together relate to subscription.
 \end{enumerate}
 
-\textbf{Validation.} We grounded the tasks in the decision problem the data's authors report for this bank: selecting the best set of clients to contact in order to cut campaign cost~\cite{moro}. Each task maps to a lever the manager controls: list selection (T1), campaign timing and scale (T2), the attempt cap (T3), and reading the economic context (T4). We excluded \texttt{duration} from targeting views because it is only known after a call ends. It remains available in T4 for post-hoc analysis of call quality.
+The tasks come from the goal the data's authors describe for this bank: choosing which clients to call so that the campaign costs less~\cite{moro}. Each task matches one decision: the call list (T1), campaign timing and size (T2), the call limit (T3) and the economic conditions (T4). We left out call \texttt{duration}, because it is only known after the call ends.
 
 \section{Charts (How)}
-Design choices follow the What--Why--How framework and the effectiveness and expressiveness principles~\cite{munzner}. All charts share one encoding convention. Teal always encodes conversion (subscription rate), and grey encodes volume or below-average segments. Titles are generated from the filtered data. Fig.~\ref{fig:seg}--\ref{fig:heat} show the views for the full UCI file.
+\label{sec:charts}
+All charts follow the same rules. Teal always means the subscription rate, or a group above average. Grey means call volume, or a group below average. Each chart card has three lines of text:
+\begin{itemize}
+\item a \emph{headline} that states the finding, computed from the current data (for example, ``The busiest months had the lowest subscription rates'');
+\item a line with the \emph{numbers} behind it;
+\item a short \emph{hint} on how to read the chart and what to click.
+\end{itemize}
+Headlines are full sentences of about ten words. When the manager filters the data, the headline is recomputed. If the finding changes, the headline changes with it.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{fig_segments.png}
-\caption{Chart 1 (custom D3): variable-width bar chart of subscription rate by job.}
+\caption{Chart 1 (custom D3): subscription rate by job. Column width is the job's share of all calls.}
 \label{fig:seg}
 \end{figure}
 
-\textbf{Chart 1: SegmentMosaic (custom, T1).} \emph{Marks:} one rectangle per category, an area mark. \emph{Channels:} the horizontal \emph{length} of a column encodes the segment's share of calls (quantitative), and its vertical position/length on a common baseline encodes subscription rate (quantitative). Width times height is therefore proportional to subscriptions won. Hue (teal or grey) redundantly encodes above or below the overall rate, which a dashed reference line also marks. Columns are sorted by rate. Position on a common scale is the most effective channel for the rate that managers compare. Width adds size without a second chart, which an ordinary bar chart cannot show. Fig.~\ref{fig:seg} shows that students (2.1\% of calls) and retirees (4.2\%) convert at 31\% and 25\%, while blue-collar clients make up 22\% of calls but convert at only 6.9\%. \emph{Rejected:} a sorted bar chart of rate, because it makes 875 students look as important as 10{,}419 admin clients; and a scatterplot of size versus rate, because it loses the part-to-whole reading. \emph{Build:} a React function component that draws with D3~v7 (scales, axes, data join) in a \texttt{useEffect} hook and re-renders through a \texttt{ResizeObserver}. It is bundled with webpack, and its Python class is generated by \texttt{dash-generate-components}. A click calls \texttt{setProps(\{selected\})}, which exposes the selected category to Dash callbacks.
+\subsection{Chart 1: Who subscribes (T1, custom D3)}
+Each client group is one rectangle (Fig.~\ref{fig:seg}). Its \emph{height} is the subscription rate and its \emph{width} is the group's share of all calls. Width times height is then proportional to the subscriptions the group produced. Columns are sorted from highest to lowest rate. A dashed line marks the average, and columns above it are teal. Height on a common baseline is the most accurate way to compare the rates, and width adds group size without a second chart.
+
+The headline for jobs reads ``Students and retirees subscribe most; blue-collar workers least''. The numbers line adds that students subscribe at 31\% but are only 2.1\% of calls, while blue-collar workers are 22\% of calls at 6.9\%. A drop-down regroups the clients by job, age group, previous campaign outcome or contact type. Clicking a column filters the other three charts.
+
+We rejected a plain sorted bar chart, our Phase~1 design, because it makes 875 students look as important as 10{,}419 admin staff. We also rejected a scatterplot of size against rate, because it does not show each group as a part of the whole.
+
+The chart is a React function component that draws with D3~v7 inside a \texttt{useEffect} hook and redraws when its card is resized. Webpack bundles it, and \texttt{dash-generate-components} creates its Python class. A click calls \texttt{setProps(\{selected\})}, which passes the chosen group to the Dash callbacks.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{fig_time.png}
-\caption{Chart 2: monthly call volume (bars) and subscription rate (line).}
+\caption{Chart 2: calls per month (top) and the share who subscribed (bottom).}
 \label{fig:time}
 \end{figure}
 
-\textbf{Chart 2: Volume and conversion over time (T2).} \emph{Marks:} bars (volume) and a line with point marks (rate), stacked in two vertically aligned panels that share the ordinal month axis. \emph{Channels:} vertical position or length for both quantities, and horizontal position for time. Separate aligned panels avoid the misleading scaling of a dual-axis chart. Fig.~\ref{fig:time} shows the strongest pattern in the data: the busiest months converted worst (May~2008: 7{,}762 calls at 3.1\%; Spearman $\rho=-0.67$ across months). From mid-2009 volume fell sharply and monthly rates mostly exceeded 35\%. \emph{Rejected:} a dual-axis line chart, because the arbitrary alignment of two y-scales invites false crossings; and a calendar heatmap, because 26 sparse months do not fill a calendar.
+\subsection{Chart 2: When calls work (T2)}
+Two aligned panels share the month axis (Fig.~\ref{fig:time}). Bars show calls per month, and a line shows the share who subscribed. We used two panels instead of one chart with two y-axes, because two y-axes can be scaled to make any two lines cross.
+
+The headline reads ``The busiest months had the lowest subscription rates''. In May 2008 the bank made 7{,}762 calls and 3.1\% subscribed. Across months, volume and rate move in opposite directions (Spearman $\rho=-0.67$). From June 2009 no month had more than 770 calls, and 15 of those 16 months converted above 35\%. Clicking a month filters the other charts to that month.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{fig_cap.png}
-\caption{Chart 3: subscription rate by number of calls to a client, with a cap of 4.}
+\caption{Chart 3: subscription rate by number of calls to the same client, with a cap of four calls.}
 \label{fig:cap}
 \end{figure}
 
-\textbf{Chart 3: Diminishing returns and the attempt cap (T3).} \emph{Marks:} bars for each call count (1--14, with a 15+ bin) and error-bar line marks. \emph{Channels:} length for rate, and position along an ordered axis for the count. Hue separates calls within the cap (teal) from calls beyond it (light grey), and a dotted rule marks the cap. 95\% Wilson intervals show that rates beyond about 10 calls rest on few clients. Fig.~\ref{fig:cap} shows the rate falling from 13.0\% on the first call to 9.4\% by the fourth and below 8\% afterwards. With a cap of 4, the title reports that 19\% of calls would be saved and 7\% of subscriptions lost; a cap of 6 saves 11\% of calls and loses 2\%. \emph{Rejected:} a cumulative-gain curve, because managers reason in whole calls and the curve hides per-attempt rates.
+\subsection{Chart 3: When to stop calling (T3)}
+One bar per number of calls, from 1 to 9 and then 10 or more (Fig.~\ref{fig:cap}). Bar height is the subscription rate and is labelled on the bar. A slider sets the cap: bars within the cap are teal and bars above it are grey. Bars with fewer than 30 clients are hidden, because their rates are mostly noise.
+
+The rate falls from 13.0\% after one call to 9.4\% after four and 3.6\% after ten or more. The headline gives the cost of the cap the manager picks: ``Stopping at 4 calls saves 19\% of calls and loses 7\% of subscriptions''. A cap of 6 saves 11\% of calls and loses 2\%. We rejected a cumulative gain curve, because managers think in whole calls and the curve hides the rate of each call.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{fig_heat.png}
-\caption{Chart 4: subscription rate by age and 3-month Euribor (binned heatmap).}
+\caption{Chart 4: subscription rate by age and 3-month Euribor rate.}
 \label{fig:heat}
 \end{figure}
 
-\textbf{Chart 4: Two-attribute relationship (T4).} \emph{Marks:} rectangular area marks in a 2-D grid of equal-width bins. \emph{Channels:} horizontal and vertical position for the two quantitative attributes, and a sequential single-hue luminance ramp for rate. Cells with fewer than 30 clients are left blank rather than shown with noisy rates. Binning solves overplotting: a raw scatterplot of 41k points with a binary colour, which we rejected, reduces to a solid blob. Fig.~\ref{fig:heat} shows that conversion depends far more on the interest-rate climate than on age. Clients called when Euribor was in its lowest third converted at 24.4\%, versus 5.3\% in its highest third. Clients aged 60+ convert at 40\% overall but were called almost only in the low-rate regime, a confound the view makes visible. Equal-width bins keep the gaps in Euribor honest; they reveal that the bank operated in two distinct rate regimes.
+\subsection{Chart 4: Under which conditions (T4)}
+A grid of cells, with one attribute across and one down (Fig.~\ref{fig:heat}). Each attribute is cut into six equal-width ranges. Cell colour and the printed value show the subscription rate, and cells with fewer than 30 clients are left blank. Two drop-downs pick the attributes. We rejected a scatterplot, because 41{,}000 points coloured by a yes/no outcome merge into a solid block.
 
-\textbf{Controls and linking.} Each control answers one question.
-(1)~\emph{File upload}: ``What do my own campaign's numbers say?'' All views are computed from the uploaded file. Columns are inferred from types, so the app does not depend on hard-coded column names.
-(2)~\emph{Segment-by dropdown} (Chart 1): ``Which client attribute separates converters best?''
-(3)~\emph{Click a column in Chart 1}: ``How do the trend, the call curve and the conditions look for this segment alone?'' This filters Charts 2--4 and the KPI cards.
-(4)~\emph{Click a month in Chart 2}: ``Who converted in this month?'' This filters Charts 1, 3 and 4.
-(5)~\emph{Cap slider} (Chart 3): ``What would a cap of $N$ calls cost and save?''
-(6)~\emph{x/y dropdowns} (Chart 4): ``Which pair of conditions marks high conversion?''
-(7)~\emph{Outcome dropdown} and \emph{Reset}: choose the yes/no target in other files and clear all filters.
-All views also have tooltips that report counts, so small segments are never over-read. Filters are linked through Dash callbacks: Chart 1's \texttt{selected} prop and a store holding the selected month are inputs to every other chart's callback.
+The headline compares the attributes: ``Subscription rate is 4.6$\times$ higher when Euribor rate is low''. Clients called in the lowest third of Euribor rates subscribed at 24\%, and in the highest third at 5.3\%. For age the same comparison gives only 1.1$\times$. The blank middle rows also show that the bank worked in two separate interest-rate periods. Older clients look like strong prospects: clients aged 60 and over subscribed at 40\%. But 86\% of their calls happened when Euribor was below 2\%, against 33\% for all clients, so part of their high rate comes from the timing of the calls.
 
-\textbf{Changes since the Tableau draft.} \textcolor{red}{[Edit to match your draft.]} The Tableau draft used a sorted bar chart of rate by job, which hid segment size; it became the custom variable-width chart. The draft's dual-axis time chart became two aligned panels. We added confidence intervals and the cap simulation to Chart 3, replaced the scatterplot with a binned heatmap, and replaced static titles with data-driven takeaway titles.
+\subsection{Controls and linking}
+Each control answers one question.
+\begin{enumerate}
+\item \emph{File upload:} What do our own campaign's numbers say? The app accepts any CSV with the UCI column names.
+\item \emph{Group drop-down} (Chart 1): Which grouping separates subscribers best?
+\item \emph{Click a column} (Chart 1): How do timing, call count and conditions look for this group? Filters Charts 2--4 and the summary cards.
+\item \emph{Click a month} (Chart 2): Who subscribed in this month? Filters Charts 1, 3 and 4.
+\item \emph{Cap slider} (Chart 3): What would a cap of $N$ calls save and cost?
+\item \emph{Attribute drop-downs} (Chart 4): Which conditions go with high subscription?
+\end{enumerate}
+Active filters appear as tags above the charts, and one button clears them. Tooltips give the number of calls behind each rate. Linking is done with Dash callbacks: the custom chart's \texttt{selected} property and a store holding the chosen month are inputs to every other chart.
 
 \section{Use Case}
-Ana manages the next term-deposit campaign with a budget of 20{,}000 calls. She uploads last year's export. Chart~1, segmented by job, shows that retirees and students convert 2--3$\times$ the average but are small. Switching the dropdown to \texttt{poutcome} shows that clients whose previous campaign succeeded convert at 65\%, so she puts all of them at the top of the list. She clicks \emph{retired}: Chart~3 updates, showing a first-call rate of 29\%, and Chart~4 shows that retirees convert at 47.5\% when Euribor is low. In Chart~2 she sees that the flood of May~2008 calls converted at 3\%, so she spreads volume across months instead. Finally she drags the cap slider. A cap of 4 for the general list saves about a fifth of the calls for a 7\% loss in subscriptions, and she reallocates those calls to the high-converting segments.
+\label{sec:use}
+Ana plans the next term-deposit campaign with a budget of 20{,}000 calls. She opens the app with last campaign's file. Chart~1 shows that students and retirees subscribe at two to three times the average but are few. She switches the grouping to previous campaign outcome: clients whose last campaign succeeded subscribe at 65\%, so she puts all of them at the top of the list.
+
+She clicks \emph{retired}. Chart~3 now shows that 29\% of retirees subscribed after one call, and Chart~4 shows a rate of 47\% for retirees called when Euribor was in its lowest third. In Chart~2 she sees that the 7{,}762 calls of May 2008 converted at 3.1\%, so she spreads calls over several months. She clears the filter and moves the cap slider to 4: this saves about a fifth of the calls for 7\% fewer subscriptions. She moves those calls to the high-converting groups.
 
 \section{Conclusion}
-Campaign Targeting Explorer turns a raw call log into three actionable answers: whom to prioritize (small, high-converting segments and prior successes), when not to push volume, and where to cap attempts. The custom variable-width chart shows segment rate and size together, and the linked filters let a manager test each answer for any segment or month. \emph{Limitations:} the data are observational, and the economic climate and time are confounded with volume, so the views suggest hypotheses to test, for example with an A/B test of a call cap, rather than causal effects. The data also come from one bank in 2008--2010. Future work includes cost inputs to show cost per acquisition directly.
+Campaign Targeting Explorer turns a call log into three answers a manager can act on: whom to call first (small high-converting groups and past successes), when not to push volume, and where to cap calls. Moving from Tableau to Dash let us show group size next to rate, separate the years, compute the titles from the data and link the charts.
+
+The data are observational, and time, call volume and the economy changed together. The charts therefore suggest what to test, for example a call cap tried on part of the list first, rather than prove causes. The data also come from one bank in 2008--2010. A next step would be to add the cost per call, so the app can show the cost of each new customer.
 
 \begin{thebibliography}{1}
 \bibitem{moro} S.~Moro, P.~Cortez, and P.~Rita, ``A data-driven approach to predict the success of bank telemarketing,'' \emph{Decision Support Systems}, vol.~62, pp.~22--31, 2014.

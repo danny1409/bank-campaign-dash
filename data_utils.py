@@ -1,259 +1,124 @@
-"""Loading, cleaning and aggregation helpers for the campaign dashboard.
+"""Loading, cleaning and summary tables for the campaign dashboard.
 
-Everything here works on whatever file the user uploads. Column roles
-(outcome, categorical, numeric, count, time) are inferred from the data,
-with the UCI Bank Marketing column names used only as preferred defaults.
+The app works with the UCI Bank Marketing file (bank-additional-full.csv)
+or any export with the same column names.
 """
-from __future__ import annotations
-
 import base64
 import io
-import math
 
 import numpy as np
 import pandas as pd
 
-MONTHS = ["jan", "feb", "mar", "apr", "may", "jun",
-          "jul", "aug", "sep", "oct", "nov", "dec"]
-POSITIVE_WORDS = {"yes", "y", "true", "1", "subscribed", "success", "positive"}
-MAX_CATEGORIES = 30          # a text column with more levels is treated as an ID
-MIN_CELL = 30                # hide heatmap cells with fewer clients than this
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+REQUIRED = ["y", "job", "age", "month", "campaign", "poutcome", "contact", "euribor3m"]
+MIN_CLIENTS = 30   # rates from fewer clients than this are not shown or not used in titles
+
+# Readable names for the columns the app shows.
+NAMES = {
+    "job": "job", "age_group": "age group", "poutcome": "previous campaign outcome",
+    "contact": "contact type", "education": "education", "marital": "marital status",
+    "age": "age", "euribor3m": "Euribor rate", "nr.employed": "bank-sector employment",
+    "cons.conf.idx": "consumer confidence", "cons.price.idx": "consumer prices",
+}
+
+# Plural, readable labels for segment values, used in chart titles.
+WHO = {
+    "admin.": "admin staff", "blue-collar": "blue-collar workers", "entrepreneur": "entrepreneurs",
+    "housemaid": "housemaids", "management": "managers", "retired": "retirees",
+    "self-employed": "self-employed clients", "services": "service workers", "student": "students",
+    "technician": "technicians", "unemployed": "unemployed clients", "unknown": "clients of unknown job",
+    "success": "clients with a past success", "failure": "clients with a past failure",
+    "nonexistent": "new clients", "cellular": "clients called on a mobile",
+    "telephone": "clients called on a landline", "<25": "clients under 25", "25-34": "clients aged 25-34",
+    "35-44": "clients aged 35-44", "45-54": "clients aged 45-54", "55-64": "clients aged 55-64",
+    "65+": "clients aged 65+",
+}
 
 
-# --------------------------------------------------------------------------
-# Loading and cleaning
-# --------------------------------------------------------------------------
-def parse_upload(contents: str, filename: str) -> pd.DataFrame:
-    """Decode a dcc.Upload payload into a DataFrame (CSV with ; or , or XLSX)."""
-    _, b64 = contents.split(",", 1)
-    raw = base64.b64decode(b64)
-    name = (filename or "").lower()
-    if name.endswith((".xlsx", ".xls")):
-        return pd.read_excel(io.BytesIO(raw))
-    text = raw.decode("utf-8-sig", errors="replace")
-    first = text.splitlines()[0] if text else ""
-    sep = ";" if first.count(";") > first.count(",") else ","
-    return pd.read_csv(io.StringIO(text), sep=sep)
+def read_csv(source) -> pd.DataFrame:
+    """Read a CSV that uses ';' (UCI) or ',' as separator."""
+    return pd.read_csv(source, sep=None, engine="python")
+
+
+def read_upload(contents: str) -> pd.DataFrame:
+    """Decode the base64 payload from dcc.Upload."""
+    raw = base64.b64decode(contents.split(",", 1)[1])
+    return read_csv(io.StringIO(raw.decode("utf-8-sig", errors="replace")))
 
 
 def clean(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    """Clean a raw campaign table and add derived columns.
-
-    Returns the cleaned frame and a list of human-readable cleaning notes
-    that the app shows under the upload box.
-    """
-    notes = []
+    """Clean the raw table and add the derived columns. Returns (data, notes)."""
     df = df.copy()
-    df.columns = [str(c).strip().strip('"').strip() for c in df.columns]
+    df.columns = [str(c).strip().strip('"') for c in df.columns]
+    missing = [c for c in REQUIRED if c not in df.columns]
+    if missing:
+        raise ValueError("missing column(s): " + ", ".join(missing))
 
-    # Strip whitespace/quotes in text columns.
-    for c in df.select_dtypes(include=["object", "string"]).columns:
-        df[c] = df[c].astype(str).str.strip().str.strip('"')
-        df.loc[df[c].isin(["nan", "None", ""]), c] = np.nan
-
-    # Numbers stored as text -> numeric.
-    for c in df.select_dtypes(include=["object", "string"]).columns:
-        conv = pd.to_numeric(df[c], errors="coerce")
-        if conv.notna().mean() > 0.95 and df[c].notna().sum() > 0:
-            df[c] = conv
-            notes.append(f"Converted '{c}' from text to numbers.")
-
+    notes = []
     n0 = len(df)
     df = df.drop_duplicates().reset_index(drop=True)
-    if len(df) < n0:
-        notes.append(f"Removed {n0 - len(df):,} exact duplicate rows.")
+    notes.append(f"Removed {n0 - len(df):,} duplicate rows.")
 
-    # 'unknown' is kept as its own category (it is informative, e.g. for
-    # credit default); real missing values in text columns become 'missing'.
-    for c in df.select_dtypes(include=["object", "string"]).columns:
-        miss = df[c].isna().sum()
-        if miss:
-            df[c] = df[c].fillna("missing")
-            notes.append(f"Filled {miss:,} missing values in '{c}' with 'missing'.")
-    num_cols = df.select_dtypes(include="number").columns
-    for c in num_cols:
-        miss = df[c].isna().sum()
-        if miss:
-            df[c] = df[c].fillna(df[c].median())
-            notes.append(f"Filled {miss:,} missing values in '{c}' with the median.")
+    # 'unknown' stays as its own category. Empty cells become 'missing' (text) or the median (numbers).
+    for c in df.columns:
+        if df[c].isna().any():
+            df[c] = df[c].fillna(df[c].median() if pd.api.types.is_numeric_dtype(df[c]) else "missing")
+            notes.append(f"Filled empty cells in '{c}'.")
 
-    # Bank-marketing specific derived columns (only when the columns exist).
-    if "pdays" in df.columns and pd.api.types.is_numeric_dtype(df["pdays"]):
-        df["previously_contacted"] = np.where(df["pdays"] == 999, "no", "yes")
-        notes.append("Derived 'previously_contacted' from pdays (999 = never contacted).")
-    if "age" in df.columns and pd.api.types.is_numeric_dtype(df["age"]):
-        bins = [0, 25, 35, 45, 55, 65, 200]
-        labels = ["<25", "25-34", "35-44", "45-54", "55-64", "65+"]
-        df["age_group"] = pd.cut(df["age"], bins=bins, labels=labels, right=False).astype(str)
-        notes.append("Derived 'age_group' from age.")
+    df["subscribed"] = df["y"].astype(str).str.strip().str.lower().eq("yes")
+    df["age_group"] = pd.cut(df["age"], [0, 25, 35, 45, 55, 65, 200], right=False,
+                             labels=["<25", "25-34", "35-44", "45-54", "55-64", "65+"]).astype(str)
 
-    period_note = add_period(df)
-    if period_note:
-        notes.append(period_note)
+    # The file has a month name but no year. In the UCI file the rows are in date order
+    # (May 2008 to Nov 2010), so a new year starts each time the month number goes down.
+    m = df["month"].astype(str).str.lower().str[:3].map(MONTHS.index) + 1
+    year_starts = m.diff() < 0
+    if year_starts.sum() <= 5:
+        df["period"] = pd.PeriodIndex.from_fields(year=2008 + year_starts.cumsum(), month=m, freq="M")
+        notes.append("Rows are in date order, so the year was worked out from the month order.")
+    else:
+        df["period"] = pd.PeriodIndex.from_fields(year=2000, month=m, freq="M")
+        notes.append("Rows are not in date order, so months are grouped across years.")
     return df, notes
 
 
-def add_period(df: pd.DataFrame) -> str | None:
-    """Add a sortable '_period' column (time axis) if the data allow it.
-
-    * A real date column -> calendar month (YYYY-MM).
-    * A 'month' name column in chronological row order (as in the UCI file,
-      May 2008 - Nov 2010) -> year inferred from month roll-overs.
-    * A 'month' column in random order -> calendar month only (Jan..Dec).
-    """
-    for c in df.columns:
-        if "date" in c.lower():
-            d = pd.to_datetime(df[c], errors="coerce")
-            if d.notna().mean() > 0.9:
-                df["_period"] = d.dt.to_period("M").astype(str)
-                return f"Built monthly periods from date column '{c}'."
-    if "month" in df.columns:
-        m = df["month"].astype(str).str.lower().str[:3]
-        idx = m.map({k: i for i, k in enumerate(MONTHS)})
-        if idx.notna().mean() < 0.9:
-            return None
-        rollovers = int((idx.diff() < 0).sum())
-        changes = int((idx.diff() != 0).sum())
-        if rollovers <= 5 and changes < 60:          # rows are in date order
-            year = 2008 + (idx.diff() < 0).cumsum()
-            df["_period"] = year.astype(str) + "-" + (idx + 1).astype(int).map("{:02d}".format)
-            return ("Rows are in date order: inferred the year from month roll-overs "
-                    "and built a YYYY-MM period (start year 2008, per the UCI notes).")
-        df["_period"] = (idx + 1).astype(int).map("{:02d}".format) + " " + m.str.capitalize()
-        return "Rows are not in date order: grouped by calendar month only."
-    return None
-
-
-# --------------------------------------------------------------------------
-# Column-role inference
-# --------------------------------------------------------------------------
-def infer_roles(df: pd.DataFrame) -> dict:
-    cols = [c for c in df.columns if not c.startswith("_")]
-    binary = [c for c in cols if df[c].nunique() == 2]
-    outcome = "y" if "y" in binary else (binary[-1] if binary else None)
-
-    categorical, numeric, counts = [], [], []
-    for c in cols:
-        if c == outcome:
-            continue
-        nun = df[c].nunique()
-        if pd.api.types.is_numeric_dtype(df[c]):
-            if nun > 12:
-                numeric.append(c)
-            elif nun >= 2:
-                categorical.append(c)
-            is_int = np.allclose(df[c] % 1, 0)
-            if is_int and df[c].min() >= 0 and 3 <= nun <= 80:
-                counts.append(c)
-        elif 2 <= nun <= MAX_CATEGORIES:
-            categorical.append(c)
-
-    def pick(options, preferred):
-        for p in preferred:
-            if p in options:
-                return p
-        return options[0] if options else None
-
-    return {
-        "outcome": outcome,
-        "binary": binary,
-        "categorical": categorical,
-        "numeric": numeric,
-        "counts": counts,
-        "has_period": "_period" in df.columns,
-        "default_segment": pick(categorical, ["job", "age_group", "education"]),
-        "default_count": pick(counts, ["campaign", "previous"]),
-        "default_x": pick(numeric, ["age"]),
-        "default_y": pick([c for c in numeric if c != pick(numeric, ["age"])],
-                          ["euribor3m", "nr.employed", "duration", "balance"]),
-    }
-
-
-def positive_mask(series: pd.Series) -> pd.Series:
-    """Boolean mask of the positive outcome class of a binary column."""
-    vals = list(series.dropna().unique())
-    for v in vals:
-        if str(v).strip().lower() in POSITIVE_WORDS:
-            return series == v
-    # Otherwise treat the minority class as the positive outcome.
-    minority = series.value_counts().idxmin()
-    return series == minority
-
-
-# --------------------------------------------------------------------------
-# Aggregations used by the four charts
-# --------------------------------------------------------------------------
-def wilson(k, n, z=1.96):
-    """95% Wilson score interval for a proportion (vectorised)."""
-    k = np.asarray(k, dtype=float)
-    n = np.asarray(n, dtype=float)
-    p = np.where(n > 0, k / np.maximum(n, 1), 0)
-    denom = 1 + z ** 2 / np.maximum(n, 1)
-    centre = (p + z ** 2 / (2 * np.maximum(n, 1))) / denom
-    half = z * np.sqrt(p * (1 - p) / np.maximum(n, 1) + z ** 2 / (4 * np.maximum(n, 1) ** 2)) / denom
-    return centre - half, centre + half
-
-
-def segment_table(df, seg, pos):
-    g = pd.DataFrame({"category": df[seg].astype(str), "pos": pos}).groupby("category")
-    t = g["pos"].agg(n="size", positives="sum").reset_index()
-    t["positives"] = t["positives"].astype(int)
-    t["n"] = t["n"].astype(int)
-    return t
-
-
-def period_table(df, pos):
-    t = (pd.DataFrame({"period": df["_period"], "pos": pos})
-         .groupby("period")["pos"].agg(n="size", positives="sum").reset_index()
-         .sort_values("period"))
+def by_group(d: pd.DataFrame, col: str) -> pd.DataFrame:
+    """Calls, subscriptions and rate per value of a column."""
+    t = d.groupby(col, observed=True)["subscribed"].agg(n="size", positives="sum").reset_index()
     t["rate"] = t["positives"] / t["n"]
     return t
 
 
-def count_table(df, count_col, pos, top=15):
-    c = df[count_col].clip(upper=top).astype(int)
-    t = (pd.DataFrame({"k": c, "pos": pos}).groupby("k")["pos"]
-         .agg(n="size", positives="sum").reset_index())
-    t["rate"] = t["positives"] / t["n"]
-    t["lo"], t["hi"] = wilson(t["positives"], t["n"])
-    t["label"] = t["k"].astype(str)
-    t.loc[t["k"] == top, "label"] = f"{top}+" if (df[count_col] > top).any() else str(top)
+def calls_table(d: pd.DataFrame, top: int = 10) -> pd.DataFrame:
+    """Subscription rate by number of calls to the client, with a 'top+' bin."""
+    t = by_group(d.assign(calls=d["campaign"].clip(upper=top)), "calls")
+    t["label"] = t["calls"].astype(str).where(t["calls"] < top, f"{top}+")
     return t
 
 
-def cap_impact(df, count_col, pos, cap):
-    """Share of calls saved and of conversions lost if contacts were capped."""
-    calls = df[count_col].clip(lower=0)
-    saved = (calls - cap).clip(lower=0).sum() / max(calls.sum(), 1)
-    lost = (pos & (df[count_col] > cap)).sum() / max(pos.sum(), 1)
-    return float(saved), float(lost)
+def cap_impact(d: pd.DataFrame, cap: int) -> tuple[float, float]:
+    """Share of calls saved and of subscriptions lost if no client got more than `cap` calls."""
+    saved = (d["campaign"] - cap).clip(lower=0).sum() / d["campaign"].sum()
+    lost = (d["subscribed"] & (d["campaign"] > cap)).sum() / max(d["subscribed"].sum(), 1)
+    return saved, lost
 
 
-def _bins(s: pd.Series, n_bins: int):
-    vals = np.sort(s.unique())
-    if len(vals) <= n_bins:
-        # Few distinct values: one bin per value, labelled by the value.
-        return s.astype(float), [float(v) for v in vals]
-    edges = np.linspace(s.min(), s.max(), n_bins + 1)
-    idx = np.clip(np.digitize(s, edges[1:-1]), 0, n_bins - 1)
-    centres = (edges[:-1] + edges[1:]) / 2
-    return pd.Series(centres[idx], index=s.index), [float(c) for c in centres]
+def equal_bins(s: pd.Series, k: int = 6) -> pd.Series:
+    """Cut a number column into k equal-width bins with readable labels."""
+    edges = np.linspace(s.min(), s.max(), k + 1)
+    for decimals in range(4):  # use as few decimals as keep the labels distinct
+        ends = [f"{e:.{decimals}f}" for e in edges]
+        if len(set(ends)) == k + 1:
+            break
+    labels = [f"{a} to {b}" for a, b in zip(ends[:-1], ends[1:])]
+    return pd.cut(s, edges, labels=labels, include_lowest=True)
 
 
-def heat_table(df, xcol, ycol, pos, nx=16, ny=12):
-    bx, xs = _bins(df[xcol], nx)
-    by, ys = _bins(df[ycol], ny)
-    t = (pd.DataFrame({"x": bx, "y": by, "pos": pos})
-         .groupby(["x", "y"])["pos"].agg(n="size", positives="sum").reset_index())
-    t["rate"] = t["positives"] / t["n"]
-    t.loc[t["n"] < MIN_CELL, "rate"] = np.nan
-    z = t.pivot(index="y", columns="x", values="rate").reindex(index=ys, columns=xs)
-    nmat = t.pivot(index="y", columns="x", values="n").reindex(index=ys, columns=xs)
-    return z, nmat
+def low_high_rates(d: pd.DataFrame, col: str) -> tuple[float, float]:
+    """Subscription rate in the lowest and the highest third of a column."""
+    q = d[col].rank(pct=True)
+    return d.loc[q <= 1 / 3, "subscribed"].mean(), d.loc[q > 2 / 3, "subscribed"].mean()
 
 
-def spearman(a: pd.Series, b: pd.Series) -> float:
-    if len(a) < 3:
-        return float("nan")
-    r = a.rank().corr(b.rank())
-    return float(r) if not math.isnan(r) else float("nan")
+def who(value) -> str:
+    return WHO.get(str(value), str(value))

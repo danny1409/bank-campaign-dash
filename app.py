@@ -1,23 +1,12 @@
-"""Campaign Targeting Explorer: a Dash app for retail-bank telemarketing managers.
+"""Campaign Targeting Explorer: a Dash app for bank telemarketing managers.
 
-Upload a campaign call log (e.g. the UCI Bank Marketing file) and the app
-answers four planning questions:
-  1. Which client segments convert best, and how big are they?   (custom D3 chart)
-  2. How did volume and conversion move over the campaign months?
-  3. After how many calls does another call stop paying off?
-  4. How do two numeric client/economic attributes jointly relate to conversion?
-
+Four linked charts answer: whom to call, when to call, and when to stop calling.
 Run locally:  python app.py   ->  http://127.0.0.1:8050
 """
-from __future__ import annotations
-
 import os
-import pickle
-import tempfile
 import uuid
 
 import numpy as np
-import pandas as pd
 import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from plotly.subplots import make_subplots
@@ -25,419 +14,279 @@ from plotly.subplots import make_subplots
 import data_utils as du
 from segment_mosaic import SegmentMosaic
 
-ACCENT = "#0f766e"
-ACCENT_LIGHT = "#99d5cc"
-GREY = "#9ca3af"
-INK = "#111827"
-SAMPLE_PATH = os.path.join(os.path.dirname(__file__), "data", "bank-additional-full.csv")
-CACHE_DIR = os.path.join(tempfile.gettempdir(), "campaign_dash_cache")
-os.makedirs(CACHE_DIR, exist_ok=True)
-_MEMORY: dict[str, pd.DataFrame] = {}
+TEAL, GREY, LIGHT, INK = "#0f766e", "#9ca3af", "#d1d5db", "#111827"
+SEGMENT_OPTIONS = ["job", "age_group", "poutcome", "contact"]
+HEAT_OPTIONS = ["age", "euribor3m", "nr.employed", "cons.conf.idx"]
 
-# --------------------------------------------------------------------------
-# Server-side storage of uploaded data (keeps 40k rows out of the browser)
-# --------------------------------------------------------------------------
-def save_df(df: pd.DataFrame) -> str:
-    key = uuid.uuid4().hex
-    _MEMORY[key] = df
-    with open(os.path.join(CACHE_DIR, key + ".pkl"), "wb") as f:
-        pickle.dump(df, f)
-    if len(_MEMORY) > 20:                       # keep memory bounded
-        _MEMORY.pop(next(iter(_MEMORY)))
-    return key
+# Datasets kept in memory, keyed by an id stored in the browser. The UCI file is loaded at start.
+UCI = os.path.join(os.path.dirname(__file__), "data", "bank-additional-full.csv")
+DATA = {"uci": du.clean(du.read_csv(UCI))}
 
 
-def load_df(key: str | None) -> pd.DataFrame | None:
-    if not key:
-        return None
-    if key in _MEMORY:
-        return _MEMORY[key]
-    path = os.path.join(CACHE_DIR, key + ".pkl")
-    if os.path.exists(path):
-        with open(path, "rb") as f:
-            df = pickle.load(f)
-        _MEMORY[key] = df
-        return df
-    return None
+def get_data(key, seg_attr=None, seg=None, period=None):
+    """The current dataset with the click filters applied."""
+    d = DATA.get(key, DATA["uci"])[0]
+    if seg is not None and seg_attr:
+        d = d[d[seg_attr].astype(str) == str(seg)]
+    if period:
+        d = d[d["period"].astype(str) == period]
+    return d
 
 
-def filtered(df, roles, outcome, seg_attr, seg_value, period, skip=()):
-    """Apply the linked-view filters (segment click, month click)."""
-    m = pd.Series(True, index=df.index)
-    if "segment" not in skip and seg_attr and seg_value is not None and seg_attr in df:
-        m &= df[seg_attr].astype(str) == str(seg_value)
-    if "period" not in skip and period and "_period" in df:
-        m &= df["_period"] == period
-    d = df[m]
-    return d, du.positive_mask(df[outcome])[m]
+def pct(x):
+    return f"{x:.1%}" if x < 0.2 else f"{x:.0%}"
 
 
-def nice(col: str | None) -> str:
-    return (col or "").replace("_", " ").replace(".", " ")
+def style(fig, height):
+    fig.update_layout(template="simple_white", height=height, showlegend=False, dragmode=False,
+                      margin=dict(l=60, r=20, t=10, b=50), font=dict(family="Inter, sans-serif", size=12),
+                      hoverlabel=dict(bgcolor=INK, font_color="white"))
+    return fig
 
 
-def empty_fig(msg: str) -> go.Figure:
+def message(text):
     fig = go.Figure()
-    fig.add_annotation(text=msg, x=0.5, y=0.5, xref="paper", yref="paper",
-                       showarrow=False, font=dict(size=14, color="#6b7280"))
-    fig.update_layout(xaxis_visible=False, yaxis_visible=False,
-                      plot_bgcolor="white", paper_bgcolor="white",
-                      margin=dict(l=10, r=10, t=10, b=10), height=360)
-    return fig
+    fig.add_annotation(text=text, showarrow=False, font=dict(size=14, color="#6b7280"))
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
+    return style(fig, 340)
 
 
-def base_layout(fig: go.Figure, height=360):
-    fig.update_layout(
-        template="simple_white", height=height,
-        margin=dict(l=60, r=20, t=10, b=50),
-        font=dict(family="Inter, system-ui, sans-serif", size=12, color=INK),
-        hoverlabel=dict(bgcolor=INK, font_color="white", font_size=12),
-        showlegend=False,
-    )
-    return fig
-
-
-# --------------------------------------------------------------------------
-# Layout
-# --------------------------------------------------------------------------
-def card(title_id, sub, body, controls=None, question=""):
+def card(n, body, hint, controls=None):
     return html.Div(className="card", children=[
-        html.H3(id=title_id, className="card-title"),
-        html.P(sub, className="card-sub"),
+        html.H3(id=f"title{n}", className="card-title"),
+        html.P(id=f"sub{n}", className="card-sub"),
         html.Div(controls, className="card-controls") if controls else None,
         body,
-        html.P(question, className="card-question") if question else None,
+        html.P(hint, className="card-hint"),
     ])
 
 
+def dropdown(id, options, value):
+    return dcc.Dropdown(id=id, options=[{"label": du.NAMES[c], "value": c} for c in options],
+                        value=value, clearable=False)
+
+
+# ---------------------------------------------------------------- layout
 app = Dash(__name__, title="Campaign Targeting Explorer")
 server = app.server
 
 app.layout = html.Div(className="page", children=[
-    dcc.Store(id="data-key"),
-    dcc.Store(id="period-sel"),
-    html.Header(className="hero", children=[
-        html.Div([
-            html.H1("Campaign Targeting Explorer"),
-            html.P("For retail-bank telemarketing managers planning the next term-deposit campaign: "
-                   "who to call, when, and when to stop calling.", className="lede"),
-        ]),
-    ]),
+    dcc.Store(id="data-key", data="uci"),
+    dcc.Store(id="period"),
+    html.H1("Campaign Targeting Explorer"),
+    html.P("Plan the next term-deposit campaign: whom to call, when to call, and when to stop.",
+           className="lede"),
 
-    html.Section(className="upload-row", children=[
-        dcc.Upload(
-            id="upload", multiple=False, className="upload",
-            children=html.Div(["Drag & drop or ", html.B("select a campaign file"),
-                               " (CSV with ; or , separators, or XLSX)"]),
-        ),
-        html.Button("Use the UCI Bank Marketing file", id="use-sample", className="btn"),
-        html.Div(id="upload-status", className="status"),
+    html.Div(className="bar", children=[
+        dcc.Upload(id="upload", className="upload",
+                   children=html.Div(["Drop or ", html.B("select"), " a campaign CSV with the UCI column names"])),
+        html.Div(id="status", className="status"),
     ]),
+    html.Div(className="bar", children=[
+        html.Div([html.Label("Group clients by"), dropdown("seg-attr", SEGMENT_OPTIONS, "job")], className="ctl"),
+        html.Div([html.Label("Filters (click a chart to add)"), html.Div(id="chips")], className="ctl wide"),
+        html.Button("Clear filters", id="reset", className="btn"),
+    ]),
+    html.Div(id="kpis", className="kpis"),
 
-    html.Div(id="main", style={"display": "none"}, children=[
-        html.Section(className="controls", children=[
-            html.Div([html.Label("Outcome (yes/no) column"),
-                      dcc.Dropdown(id="outcome", clearable=False)], className="ctl"),
-            html.Div([html.Label("Segment clients by"),
-                      dcc.Dropdown(id="seg-attr", clearable=False)], className="ctl"),
-            html.Div(className="ctl chips", children=[
-                html.Label("Active filters"),
-                html.Div(id="chips"),
-                html.Button("Reset filters", id="reset", className="btn small"),
-            ]),
-        ]),
-        html.Section(id="kpis", className="kpis"),
-        html.Section(className="grid", children=[
-            card("t1", "Column width = share of clients called; height = subscription rate; "
-                       "area = subscriptions won. Click a column to filter the other charts.",
-                 SegmentMosaic(id="mosaic", height=380),
-                 question="Question: which segments deserve more calls, given both their rate and their size?"),
-            card("t2", "Calls made per month (top) and the share that subscribed (bottom). "
-                       "Click a month to filter the other charts; click it again to clear.",
-                 dcc.Graph(id="g-time", config={"displayModeBar": False}),
-                 question="Question: did pushing more calls in a month bring proportionally more subscriptions?"),
-            card("t3", "Subscription rate by number of calls to the same client in this campaign "
-                       "(bars show 95% intervals). Move the slider to test a cap on calls per client.",
-                 dcc.Graph(id="g-cap", config={"displayModeBar": False}),
-                 controls=[html.Label(id="cap-label"),
-                           dcc.Dropdown(id="count-col", clearable=False, className="mini-dd"),
-                           dcc.Slider(id="cap", min=1, max=15, step=1, value=4,
-                                      marks={i: str(i) for i in range(1, 16)})],
-                 question="Question: what is the most calls per client worth allowing?"),
-            card("t4", "Each cell is the subscription rate of clients in that bin of both attributes "
-                       f"(cells with fewer than {du.MIN_CELL} clients are blank). Pick any two numeric attributes.",
-                 dcc.Graph(id="g-heat", config={"displayModeBar": False}),
-                 controls=[html.Div([html.Label("x"), dcc.Dropdown(id="hx", clearable=False)], className="mini"),
-                           html.Div([html.Label("y"), dcc.Dropdown(id="hy", clearable=False)], className="mini")],
-                 question="Question: under which client and economic conditions do calls convert?"),
-        ]),
-        html.Footer(["Data: S. Moro, P. Cortez, P. Rita (2014), UCI Bank Marketing dataset, CC BY 4.0. ",
-                     "Custom chart: SegmentMosaic (React + D3) Dash component."]),
+    html.Div(className="grid", children=[
+        card(1, SegmentMosaic(id="mosaic", height=380),
+             "Width = share of calls. Height = subscription rate. Click a column to filter the other charts."),
+        card(2, dcc.Graph(id="g-time", config={"displayModeBar": False}),
+             "Top: calls per month. Bottom: share who subscribed. Click a month to filter the other charts."),
+        card(3, dcc.Graph(id="g-calls", config={"displayModeBar": False}),
+             f"Teal bars are kept by the cap, grey bars are cut. Counts with under {du.MIN_CLIENTS} clients are hidden.",
+             controls=[html.Label("Most calls per client"),
+                       dcc.Slider(id="cap", min=1, max=10, step=1, value=4,
+                                  marks={i: str(i) for i in range(1, 11)})]),
+        card(4, dcc.Graph(id="g-heat", config={"displayModeBar": False}),
+             f"Darker = higher subscription rate. Blank cells have fewer than {du.MIN_CLIENTS} clients.",
+             controls=[html.Label("Across"), dropdown("hx", HEAT_OPTIONS, "age"),
+                       html.Label("Down"), dropdown("hy", HEAT_OPTIONS, "euribor3m")]),
     ]),
+    html.Footer("Data: Moro, Cortez and Rita (2014), UCI Bank Marketing dataset, CC BY 4.0."),
 ])
 
 
-# --------------------------------------------------------------------------
-# Callbacks
-# --------------------------------------------------------------------------
-@app.callback(
-    Output("data-key", "data"), Output("upload-status", "children"),
-    Output("main", "style"),
-    Output("outcome", "options"), Output("outcome", "value"),
-    Output("seg-attr", "options"), Output("seg-attr", "value"),
-    Output("count-col", "options"), Output("count-col", "value"),
-    Output("hx", "options"), Output("hx", "value"),
-    Output("hy", "options"), Output("hy", "value"),
-    Input("upload", "contents"), Input("use-sample", "n_clicks"),
-    State("upload", "filename"),
-    prevent_initial_call=True,
-)
-def ingest(contents, _n, filename):
-    """Control 1 (upload): lets the manager analyse their own campaign export."""
+# ---------------------------------------------------------------- data and filters
+@app.callback(Output("data-key", "data"), Output("status", "children"),
+              Input("upload", "contents"), State("upload", "filename"))
+def load(contents, filename):
+    """Control 1: upload another campaign file with the same columns."""
+    if contents is None:
+        df, notes = DATA["uci"]
+        return "uci", f"Showing the UCI file: {len(df):,} calls. " + " ".join(notes)
     try:
-        if ctx.triggered_id == "use-sample":
-            raw = pd.read_csv(SAMPLE_PATH, sep=";")
-            filename = "bank-additional-full.csv (UCI)"
-        else:
-            raw = du.parse_upload(contents, filename)
-        df, notes = du.clean(raw)
-        roles = du.infer_roles(df)
-        if roles["outcome"] is None:
-            raise ValueError("no yes/no outcome column was found")
-        if not roles["categorical"] or len(roles["numeric"]) < 2:
-            raise ValueError("the file needs at least one categorical and two numeric columns")
-    except Exception as e:  # noqa: BLE001 - show any parsing problem to the user
-        msg = html.Span(f"Could not use {filename}: {e}.", className="err")
-        return (no_update, msg, {"display": "none"}) + (no_update,) * 10
-
-    key = save_df(df)
-    status = html.Div([
-        html.B(f"Loaded {filename}: {len(df):,} rows × {raw.shape[1]} columns. "),
-        html.Details([html.Summary("Cleaning steps"),
-                      html.Ul([html.Li(n) for n in notes] or [html.Li("No changes needed.")])]),
-    ])
-    opt = lambda cols: [{"label": nice(c), "value": c} for c in cols]  # noqa: E731
-    counts = roles["counts"] or roles["numeric"]
-    return (key, status, {"display": "block"},
-            opt(roles["binary"]), roles["outcome"],
-            opt(roles["categorical"]), roles["default_segment"],
-            opt(counts), roles["default_count"] or counts[0],
-            opt(roles["numeric"]), roles["default_x"],
-            opt(roles["numeric"]), roles["default_y"])
+        df, notes = du.clean(du.read_upload(contents))
+    except Exception as e:  # show any problem with the file to the user
+        return no_update, html.Span(f"Could not read {filename}: {e}", className="err")
+    key = uuid.uuid4().hex
+    DATA[key] = (df, notes)
+    return key, f"Showing {filename}: {len(df):,} calls. " + " ".join(notes)
 
 
 @app.callback(Output("mosaic", "selected"),
-              Input("seg-attr", "value"), Input("reset", "n_clicks"), Input("data-key", "data"),
-              prevent_initial_call=True)
+              Input("seg-attr", "value"), Input("reset", "n_clicks"), Input("data-key", "data"))
 def clear_segment(*_):
     return None
 
 
-@app.callback(Output("period-sel", "data"),
+@app.callback(Output("period", "data"),
               Input("g-time", "clickData"), Input("reset", "n_clicks"), Input("data-key", "data"),
-              State("period-sel", "data"), prevent_initial_call=True)
-def pick_period(click, _r, _k, current):
-    """Linked view: clicking a month in chart 2 filters charts 1, 3 and 4."""
+              State("period", "data"), prevent_initial_call=True)
+def pick_month(click, _reset, _key, current):
+    """Control 4: clicking a month filters charts 1, 3 and 4. Clicking it again clears it."""
     if ctx.triggered_id != "g-time" or not click:
         return None
-    p = click["points"][0]["x"]
-    return None if p == current else p
+    month = click["points"][0]["customdata"][0]
+    return None if month == current else month
 
 
-@app.callback(Output("chips", "children"),
-              Input("mosaic", "selected"), Input("period-sel", "data"), State("seg-attr", "value"))
-def chips(seg, period, seg_attr):
-    out = []
+@app.callback(Output("chips", "children"), Output("kpis", "children"),
+              Input("data-key", "data"), Input("seg-attr", "value"), Input("mosaic", "selected"),
+              Input("period", "data"))
+def summary(key, seg_attr, seg, period):
+    chips = []
     if seg is not None:
-        out.append(html.Span(f"{nice(seg_attr)} = {seg}", className="chip"))
+        chips.append(html.Span(f"{du.NAMES[seg_attr]}: {seg}", className="chip"))
     if period:
-        out.append(html.Span(f"month = {period}", className="chip"))
-    return out or html.Span("none (whole campaign)", className="muted")
+        chips.append(html.Span(f"month: {period}", className="chip"))
+    d, everyone = get_data(key, seg_attr, seg, period), get_data(key)
+    rate, base = d["subscribed"].mean() if len(d) else 0, everyone["subscribed"].mean()
+    kpis = [("Calls", f"{len(d):,}", f"{len(d) / len(everyone):.0%} of all calls"),
+            ("Subscriptions", f"{d['subscribed'].sum():,}", f"{d['subscribed'].sum() / everyone['subscribed'].sum():.0%} of all"),
+            ("Subscription rate", pct(rate), f"average {pct(base)}")]
+    return (chips or html.Span("none: whole campaign", className="muted"),
+            [html.Div([html.Div(a, className="kpi-l"), html.Div(b, className="kpi-v"), html.Div(c, className="kpi-s")],
+                      className="kpi") for a, b, c in kpis])
 
 
-@app.callback(Output("kpis", "children"),
-              Input("data-key", "data"), Input("outcome", "value"), Input("seg-attr", "value"),
-              Input("mosaic", "selected"), Input("period-sel", "data"), Input("count-col", "value"))
-def kpis(key, outcome, seg_attr, seg, period, count_col):
-    df = load_df(key)
-    if df is None or outcome not in df:
-        return []
-    d, pos = filtered(df, None, outcome, seg_attr, seg, period)
-    _, pos_all = filtered(df, None, outcome, None, None, None)
-    n, k = len(d), int(pos.sum())
-    rate = k / n if n else 0
-    base = pos_all.mean()
-    items = [
-        ("Clients called", f"{n:,}", f"{n / len(df):.0%} of file"),
-        ("Subscriptions", f"{k:,}", f"{k / max(pos_all.sum(), 1):.0%} of all"),
-        ("Subscription rate", f"{rate:.1%}", f"{rate / base:.2f}× overall" if base else ""),
-    ]
-    if count_col in d:
-        items.append((f"Avg {nice(count_col)} per client", f"{d[count_col].mean():.2f}",
-                      f"overall {df[count_col].mean():.2f}"))
-    return [html.Div(className="kpi", children=[html.Div(lbl, className="kpi-l"),
-                                                 html.Div(val, className="kpi-v"),
-                                                 html.Div(sub, className="kpi-s")])
-            for lbl, val, sub in items]
-
-
-# ---- Chart 1: custom D3 SegmentMosaic ------------------------------------
-@app.callback(Output("mosaic", "data"), Output("mosaic", "attributeLabel"), Output("t1", "children"),
-              Input("data-key", "data"), Input("outcome", "value"), Input("seg-attr", "value"),
-              Input("period-sel", "data"))
-def chart_segments(key, outcome, seg_attr, period):
-    """Control 2 (segment dropdown): which way of grouping clients separates converters best?"""
-    df = load_df(key)
-    if df is None or seg_attr not in df or outcome not in df:
-        return [], "", ""
-    d, pos = filtered(df, None, outcome, seg_attr, None, period)
-    t = du.segment_table(d, seg_attr, pos)
+# ---------------------------------------------------------------- chart 1: who subscribes (custom D3)
+@app.callback(Output("mosaic", "data"), Output("mosaic", "attributeLabel"),
+              Output("title1", "children"), Output("sub1", "children"),
+              Input("data-key", "data"), Input("seg-attr", "value"), Input("period", "data"))
+def chart_segments(key, seg_attr, period):
+    """Control 2: the dropdown picks which attribute groups the clients."""
+    t = du.by_group(get_data(key, period=period), seg_attr)
     if t.empty:
-        return [], nice(seg_attr), "No clients match the current filters"
-    t["rate"] = t["positives"] / t["n"]
-    overall = t["positives"].sum() / t["n"].sum()
-    big = t[t["n"] >= max(30, 0.01 * t["n"].sum())]
-    best = big.sort_values("rate", ascending=False).iloc[0] if not big.empty else t.iloc[0]
-    worst = big.sort_values("rate").iloc[0] if not big.empty else t.iloc[-1]
-    share_best = best["n"] / t["n"].sum()
-    title = (f"'{best['category']}' clients convert at {best['rate'] / overall:.1f}× the average "
-             f"but are only {share_best:.0%} of calls; '{worst['category']}' converts at "
-             f"{worst['rate'] / overall:.1f}×")
-    data = t[["category", "n", "positives"]].to_dict("records")
-    return data, nice(seg_attr), title
+        return [], "", "No calls match the filters", ""
+    avg = t["positives"].sum() / t["n"].sum()
+    t["share"] = t["n"] / t["n"].sum()
+    ranked = t[t["n"] >= du.MIN_CLIENTS] if (t["n"] >= du.MIN_CLIENTS).any() else t
+    ranked = ranked.sort_values("rate", ascending=False)
+    best, worst = ranked.iloc[0], ranked.iloc[-1]
+    W = lambda r: du.who(r[seg_attr])  # noqa: E731
+    if len(ranked) >= 4:
+        title = f"{W(best).capitalize()} and {W(ranked.iloc[1])} subscribe most; {W(worst)} least"
+    elif len(ranked) == 3:
+        title = f"{W(best).capitalize()} subscribe most; {W(worst)} least"
+    else:
+        title = f"{W(best).capitalize()} subscribe more often than {W(worst)}"
+    sub = (f"{W(best).capitalize()}: {pct(best['rate'])} subscribe, {pct(best['share'])} of calls. "
+           f"{W(worst).capitalize()}: {pct(worst['rate'])}, {pct(worst['share'])} of calls. Average: {pct(avg)}.")
+    data = t.rename(columns={seg_attr: "category"})[["category", "n", "positives"]].to_dict("records")
+    return data, du.NAMES[seg_attr], title, sub
 
 
-# ---- Chart 2: volume and conversion over time -----------------------------
-@app.callback(Output("g-time", "figure"), Output("t2", "children"),
-              Input("data-key", "data"), Input("outcome", "value"), Input("seg-attr", "value"),
-              Input("mosaic", "selected"), Input("period-sel", "data"))
-def chart_time(key, outcome, seg_attr, seg, period):
-    df = load_df(key)
-    if df is None or outcome not in df:
-        return empty_fig(""), ""
-    if "_period" not in df:
-        return empty_fig("No month or date column found in this file."), "No time information in this file"
-    d, pos = filtered(df, None, outcome, seg_attr, seg, None)
-    t = du.period_table(d, pos)
+# ---------------------------------------------------------------- chart 2: when (volume vs conversion)
+@app.callback(Output("g-time", "figure"), Output("title2", "children"), Output("sub2", "children"),
+              Input("data-key", "data"), Input("seg-attr", "value"), Input("mosaic", "selected"),
+              Input("period", "data"))
+def chart_time(key, seg_attr, seg, period):
+    t = du.by_group(get_data(key, seg_attr, seg), "period").sort_values("period")
     if t.empty:
-        return empty_fig("No clients match the current filters."), "No clients match the current filters"
-    r = du.spearman(t["n"], t["rate"])
-    colors = [ACCENT if p == period else GREY for p in t["period"]]
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.35, 0.65])
-    fig.add_bar(x=t["period"], y=t["n"], marker_color=colors, row=1, col=1,
-                customdata=np.c_[t["positives"], t["rate"]],
-                hovertemplate="%{x}<br>Calls: %{y:,}<br>Subscribed: %{customdata[0]:,}"
-                              "<br>Rate: %{customdata[1]:.1%}<extra></extra>")
-    fig.add_scatter(x=t["period"], y=t["rate"], mode="lines+markers", row=2, col=1,
-                    line=dict(color=ACCENT, width=2),
-                    marker=dict(size=[11 if p == period else 6 for p in t["period"]], color=ACCENT),
-                    customdata=np.c_[t["n"], t["positives"]],
-                    hovertemplate="%{x}<br>Rate: %{y:.1%}<br>Calls: %{customdata[0]:,}"
-                                  "<br>Subscribed: %{customdata[1]:,}<extra></extra>")
-    overall = pos.mean()
-    fig.add_hline(y=overall, line_dash="dash", line_color=INK, line_width=1, row=2, col=1,
-                  annotation_text=f"overall {overall:.1%}", annotation_position="top left",
-                  annotation_font_size=11)
-    base_layout(fig, 380)
-    fig.update_layout(dragmode=False)
-    fig.update_yaxes(title_text="Calls", row=1, col=1, tickformat="~s")
-    fig.update_yaxes(title_text="Subscription rate", tickformat=".0%", row=2, col=1, rangemode="tozero")
-    fig.update_xaxes(type="category", tickangle=-45, row=2, col=1)
-    fig.update_xaxes(type="category", row=1, col=1)
+        return message("No calls match the filters."), "No calls match the filters", ""
+    t["key"] = t["period"].astype(str)
+    t["label"] = t["period"].dt.strftime("%b %Y" if t["period"].dt.year.nunique() > 1 else "%b")
+    picked = t["key"] == period
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.4, 0.6])
+    fig.add_bar(x=t["label"], y=t["n"], marker_color=np.where(picked, TEAL, GREY), customdata=t[["key"]],
+                hovertemplate="%{x}: %{y:,} calls<extra></extra>", row=1, col=1)
+    fig.add_scatter(x=t["label"], y=t["rate"], mode="lines+markers", line_color=TEAL,
+                    marker_size=np.where(picked, 12, 6), customdata=t[["key", "n"]],
+                    hovertemplate="%{x}: %{y:.1%} of %{customdata[1]:,} calls subscribed<extra></extra>",
+                    row=2, col=1)
+    avg = t["positives"].sum() / t["n"].sum()
+    fig.add_hline(y=avg, line_dash="dash", line_width=1, row=2, col=1,
+                  annotation_text=f"average {pct(avg)}", annotation_position="top left")
+    style(fig, 380)
+    fig.update_yaxes(title_text="Calls", tickformat="~s", row=1, col=1)
+    fig.update_yaxes(title_text="Subscribed", tickformat=".0%", rangemode="tozero", row=2, col=1)
+    fig.update_xaxes(tickangle=-45, row=2, col=1)
+
+    r = t["n"].corr(t["rate"], method="spearman")
     peak = t.loc[t["n"].idxmax()]
     if r < -0.3:
-        title = (f"Busy months convert worst: the peak month ({peak['period']}, {int(peak['n']):,} calls) "
-                 f"converted at {peak['rate']:.1%} (rank correlation of volume vs rate = {r:.2f})")
+        title = "The busiest months had the lowest subscription rates"
     elif r > 0.3:
-        title = (f"Busier months also converted better (rank correlation {r:.2f}); "
-                 f"the peak month was {peak['period']} at {peak['rate']:.1%}")
+        title = "Busier months also had higher subscription rates"
     else:
-        title = (f"Monthly volume says little about conversion here (rank correlation {r:.2f}); "
-                 f"rates ranged {t['rate'].min():.0%}–{t['rate'].max():.0%}")
-    return fig, title
+        title = "Call volume and subscription rate moved independently"
+    sub = f"Busiest month: {peak['label']}, {peak['n']:,} calls, {pct(peak['rate'])} subscribed."
+    return fig, title, sub
 
 
-# ---- Chart 3: diminishing returns and the contact cap --------------------
-@app.callback(Output("g-cap", "figure"), Output("t3", "children"), Output("cap-label", "children"),
-              Input("data-key", "data"), Input("outcome", "value"), Input("seg-attr", "value"),
-              Input("mosaic", "selected"), Input("period-sel", "data"),
-              Input("count-col", "value"), Input("cap", "value"))
-def chart_cap(key, outcome, seg_attr, seg, period, count_col, cap):
-    """Control 3 (cap slider): what share of calls and subscriptions does a cap of N calls cost?"""
-    df = load_df(key)
-    if df is None or count_col not in df or outcome not in df:
-        return empty_fig(""), "", ""
-    d, pos = filtered(df, None, outcome, seg_attr, seg, period)
+# ---------------------------------------------------------------- chart 3: when to stop calling
+@app.callback(Output("g-calls", "figure"), Output("title3", "children"), Output("sub3", "children"),
+              Input("data-key", "data"), Input("seg-attr", "value"), Input("mosaic", "selected"),
+              Input("period", "data"), Input("cap", "value"))
+def chart_calls(key, seg_attr, seg, period, cap):
+    """Control 5: the slider sets a cap on calls per client."""
+    d = get_data(key, seg_attr, seg, period)
     if d.empty:
-        return empty_fig("No clients match the current filters."), "No clients match the current filters", ""
-    t = du.count_table(d, count_col, pos)
-    saved, lost = du.cap_impact(d, count_col, pos, cap)
-    colors = [ACCENT if k <= cap else "#d1d5db" for k in t["k"]]
-    fig = go.Figure(go.Bar(
-        x=t["label"], y=t["rate"], marker_color=colors,
-        error_y=dict(type="data", symmetric=False, array=t["hi"] - t["rate"],
-                     arrayminus=t["rate"] - t["lo"], color="#6b7280", thickness=1, width=3),
-        customdata=np.c_[t["n"], t["positives"], t["lo"], t["hi"]],
-        hovertemplate=(f"{nice(count_col)} = %{{x}}<br>Rate: %{{y:.1%}} "
-                       "(95% CI %{customdata[2]:.1%}–%{customdata[3]:.1%})"
-                       "<br>Clients: %{customdata[0]:,}<br>Subscribed: %{customdata[1]:,}<extra></extra>"),
-    ))
-    base_layout(fig, 340)
-    fig.add_vline(x=cap - 0.5 - t["k"].min() + 1, line_color=INK, line_dash="dot", line_width=1.2)
-    fig.add_annotation(x=cap - 0.5 - t["k"].min() + 1, y=1, yref="paper", xanchor="left",
-                       text=f" cap = {cap}", showarrow=False, font=dict(size=11))
-    fig.update_xaxes(title_text=f"{nice(count_col)} (calls to this client in the campaign)", type="category")
-    fig.update_yaxes(title_text="Subscription rate", tickformat=".0%", rangemode="tozero")
-    first = t.iloc[0]
-    title = (f"A cap of {cap} calls per client would save {saved:.0%} of calls and lose "
-             f"{lost:.0%} of subscriptions; rate falls from {first['rate']:.1%} on the first call")
-    label = f"Cap on calls per client: {cap}   ·   count column:"
-    return fig, title, label
+        return message("No calls match the filters."), "No calls match the filters", ""
+    t = du.calls_table(d)
+    t = t[t["n"] >= du.MIN_CLIENTS]  # rates from very few clients are noise
+    saved, lost = du.cap_impact(d, cap)
+    fig = go.Figure(go.Bar(x=t["label"], y=t["rate"], marker_color=np.where(t["calls"] <= cap, TEAL, LIGHT),
+                           customdata=t["n"], texttemplate="%{y:.0%}", textposition="outside",
+                           hovertemplate="Call %{x}: %{y:.1%} of %{customdata:,} clients subscribed<extra></extra>"))
+    style(fig, 340)
+    fig.update_xaxes(title_text="Calls to the same client in this campaign", type="category")
+    fig.update_yaxes(title_text="Subscribed", tickformat=".0%", range=[0, t["rate"].max() * 1.2])
+    title = f"Stopping at {cap} calls saves {saved:.0%} of calls and loses {lost:.0%} of subscriptions"
+    first, at_cap = t.iloc[0], t[t["calls"] == min(cap, t["calls"].max())].iloc[0]
+    sub = (f"{pct(first['rate'])} of clients called once subscribed, against {pct(at_cap['rate'])} "
+           f"of clients called {at_cap['label']} times.")
+    return fig, title, sub
 
 
-# ---- Chart 4: relationship between two quantitative attributes ----------
-@app.callback(Output("g-heat", "figure"), Output("t4", "children"),
-              Input("data-key", "data"), Input("outcome", "value"), Input("seg-attr", "value"),
-              Input("mosaic", "selected"), Input("period-sel", "data"),
-              Input("hx", "value"), Input("hy", "value"))
-def chart_heat(key, outcome, seg_attr, seg, period, xcol, ycol):
-    """Controls 4-5 (x/y dropdowns): which pair of numeric conditions marks high conversion?"""
-    df = load_df(key)
-    if df is None or xcol not in df or ycol not in df or outcome not in df:
-        return empty_fig(""), ""
+# ---------------------------------------------------------------- chart 4: under which conditions
+@app.callback(Output("g-heat", "figure"), Output("title4", "children"), Output("sub4", "children"),
+              Input("data-key", "data"), Input("seg-attr", "value"), Input("mosaic", "selected"),
+              Input("period", "data"), Input("hx", "value"), Input("hy", "value"))
+def chart_heat(key, seg_attr, seg, period, xcol, ycol):
+    """Control 6: the two dropdowns pick the attributes on each axis."""
+    d = get_data(key, seg_attr, seg, period)
     if xcol == ycol:
-        return empty_fig("Pick two different attributes."), "Pick two different attributes"
-    d, pos = filtered(df, None, outcome, seg_attr, seg, period)
-    if len(d) < du.MIN_CELL:
-        return empty_fig("Too few clients for the current filters."), "Too few clients for the current filters"
-    z, nmat = du.heat_table(d, xcol, ycol, pos)
-    zmax = float(np.nanpercentile(z.values, 95)) if np.isfinite(z.values).any() else 1
+        return message("Pick two different attributes."), "Pick two different attributes", ""
+    if len(d) < du.MIN_CLIENTS or d[xcol].nunique() < 2 or d[ycol].nunique() < 2:
+        return message("Too few calls for the current filters."), "Too few calls for the current filters", ""
+    g = (d.assign(x=du.equal_bins(d[xcol]), y=du.equal_bins(d[ycol]))
+         .groupby(["y", "x"], observed=False)["subscribed"].agg(["mean", "size"]))
+    rate = g["mean"].where(g["size"] >= du.MIN_CLIENTS).unstack()
+    size = g["size"].unstack()
     fig = go.Figure(go.Heatmap(
-        x=z.columns, y=z.index, z=z.values, customdata=nmat.values,
-        colorscale=[[0, "#f0fdfa"], [0.5, "#2dd4bf"], [1, "#134e4a"]], zmin=0, zmax=max(zmax, 0.01),
-        colorbar=dict(title=dict(text="Rate", side="right"), tickformat=".0%", thickness=12),
-        hovertemplate=(f"{nice(xcol)} ≈ %{{x:.3g}}<br>{nice(ycol)} ≈ %{{y:.3g}}"
-                       "<br>Subscription rate: %{z:.1%}<br>Clients: %{customdata:,}<extra></extra>"),
-        hoverongaps=False, xgap=1, ygap=1,
-    ))
-    base_layout(fig, 380)
-    fig.update_layout(plot_bgcolor="#f9fafb")
-    fig.update_xaxes(title_text=nice(xcol), showgrid=False)
-    fig.update_yaxes(title_text=nice(ycol), showgrid=False)
-    # Takeaway: compare rate in the low vs high third of each attribute.
-    def thirds(col):
-        q = d[col].rank(pct=True, method="average")
-        return pos[q <= 1 / 3].mean(), pos[q > 2 / 3].mean()
-    xl, xh = thirds(xcol)
-    yl, yh = thirds(ycol)
-    cand = [(abs(xh - xl), xcol, xl, xh), (abs(yh - yl), ycol, yl, yh)]
-    _, col, lo, hi = max(cand)
-    direction = "low" if lo > hi else "high"
-    big, small = max(lo, hi), min(lo, hi)
-    ratio = f"{big / small:.1f}×" if small > 0 else "far more often"
-    title = (f"Clients with {direction} {nice(col)} convert {ratio} as often "
-             f"({big:.1%} vs {small:.1%} in the opposite third)")
-    return fig, title
+        x=rate.columns.astype(str), y=rate.index.astype(str), z=rate.values, customdata=size.values,
+        text=[[pct(v) if v == v else "" for v in row] for row in rate.values], texttemplate="%{text}",
+        colorscale=[[0, "#f0fdfa"], [1, "#134e4a"]], zmin=0, showscale=False, xgap=2, ygap=2,
+        hovertemplate="%{x}, %{y}: %{z:.1%} of %{customdata:,} clients subscribed<extra></extra>"))
+    style(fig, 380)
+    fig.update_xaxes(title_text=du.NAMES[xcol], type="category")
+    fig.update_yaxes(title_text=du.NAMES[ycol], type="category")
+
+    # Title: which attribute splits the rate more, comparing its lowest and highest thirds.
+    effects = []
+    for col in (xcol, ycol):
+        lo, hi = du.low_high_rates(d, col)
+        effects.append((max(lo, hi) / max(min(lo, hi), 1e-9), col, lo, hi))
+    effects.sort(reverse=True)
+    (ratio, col, lo, hi), (ratio2, other, *_) = effects
+    title = f"Subscription rate is {ratio:.1f}× higher when {du.NAMES[col]} is {'low' if lo > hi else 'high'}"
+    sub = (f"Lowest third of {du.NAMES[col]}: {pct(lo)} subscribe. Highest third: {pct(hi)}. "
+           f"For {du.NAMES[other]} the gap is {ratio2:.1f}×.")
+    return fig, title, sub
 
 
 if __name__ == "__main__":
